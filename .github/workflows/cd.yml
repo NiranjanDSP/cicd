@@ -1,0 +1,196 @@
+name: EquipPulse CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rollback_sha:
+        description: "Optional Git SHA to roll back to (leave empty for normal deployment)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-publish:
+    name: Build, Trivy Scan & Push to GHCR
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.rollback_sha == '' }}
+    outputs:
+      image_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set image metadata
+        id: meta
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build backend & frontend images
+        run: |
+          BACKEND_IMG="ghcr.io/${{ steps.meta.outputs.owner }}/equippulse-backend"
+          FRONTEND_IMG="ghcr.io/${{ steps.meta.outputs.owner }}/equippulse-frontend"
+          docker build -t "${BACKEND_IMG}:${{ steps.meta.outputs.sha_tag }}" -t "${BACKEND_IMG}:main" ./backend
+          docker build -t "${FRONTEND_IMG}:${{ steps.meta.outputs.sha_tag }}" -t "${FRONTEND_IMG}:main" ./frontend
+
+      - name: Trivy security gate (block CRITICAL vulnerabilities)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: ghcr.io/${{ steps.meta.outputs.owner }}/equippulse-backend:${{ steps.meta.outputs.sha_tag }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Trivy security gate (Frontend)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: ghcr.io/${{ steps.meta.outputs.owner }}/equippulse-frontend:${{ steps.meta.outputs.sha_tag }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Push immutable SHA-tagged images to GHCR
+        run: |
+          OWNER="${{ steps.meta.outputs.owner }}"
+          TAG="${{ steps.meta.outputs.sha_tag }}"
+          docker push "ghcr.io/${OWNER}/equippulse-backend:${TAG}"
+          docker push "ghcr.io/${OWNER}/equippulse-backend:main"
+          docker push "ghcr.io/${OWNER}/equippulse-frontend:${TAG}"
+          docker push "ghcr.io/${OWNER}/equippulse-frontend:main"
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build-and-publish]
+    if: ${{ always() && (needs.build-and-publish.result == 'success' || github.event.inputs.rollback_sha != '') }}
+    environment:
+      name: staging
+    steps:
+      - name: Checkout deployment config
+        uses: actions/checkout@v4
+
+      - name: Resolve target immutable SHA tag
+        id: target
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          TAG="${{ github.event.inputs.rollback_sha || needs.build-and-publish.outputs.image_tag }}"
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy & verify staging container stack
+        env:
+          DEPLOY_HOST: ${{ secrets.STAGING_HOST }}
+          DEPLOY_USER: ${{ secrets.STAGING_USER }}
+        run: |
+          OWNER="${{ steps.target.outputs.owner }}"
+          TAG="${{ steps.target.outputs.tag }}"
+          export BACKEND_IMAGE="ghcr.io/${OWNER}/equippulse-backend:${TAG}"
+          export FRONTEND_IMAGE="ghcr.io/${OWNER}/equippulse-frontend:${TAG}"
+          export ENV_NAME="staging"
+          export BUILD_SHA="${TAG}"
+          export DEPLOYMENT_VERSION="staging-${TAG:0:7}"
+          export SECRET_KEY="${{ secrets.STAGING_SECRET_KEY || 'equippulse-staging-demo-key' }}"
+
+          if [ -n "$DEPLOY_HOST" ]; then
+            echo "Deploying ${TAG} to remote staging host ${DEPLOY_HOST}..."
+            scp -o StrictHostKeyChecking=no docker-compose.deploy.yml "${DEPLOY_USER}@${DEPLOY_HOST}:~/equippulse/docker-compose.deploy.yml"
+            ssh -o StrictHostKeyChecking=no "${DEPLOY_USER}@${DEPLOY_HOST}" \
+              "cd ~/equippulse && BACKEND_IMAGE=${BACKEND_IMAGE} FRONTEND_IMAGE=${FRONTEND_IMAGE} ENV_NAME=staging BUILD_SHA=${TAG} DEPLOYMENT_VERSION=${DEPLOYMENT_VERSION} SECRET_KEY=${SECRET_KEY} docker compose -f docker-compose.deploy.yml up -d && curl -fsS http://localhost:8000/health"
+          else
+            echo "STAGING_HOST secret not configured; running ephemeral runner smoke verification of GHCR images..."
+            docker compose -f docker-compose.deploy.yml up -d
+            for i in $(seq 1 15); do
+              if curl -fsS http://localhost:8000/health; then
+                echo "Staging smoke health check passed!"
+                docker compose -f docker-compose.deploy.yml down
+                exit 0
+              fi
+              sleep 2
+            done
+            docker compose -f docker-compose.deploy.yml logs
+            docker compose -f docker-compose.deploy.yml down
+            exit 1
+          fi
+
+  deploy-production:
+    name: Deploy to Production (Manual Approval)
+    runs-on: ubuntu-latest
+    needs: [build-and-publish, deploy-staging]
+    if: ${{ always() && needs.deploy-staging.result == 'success' }}
+    environment:
+      name: production
+    steps:
+      - name: Checkout deployment config
+        uses: actions/checkout@v4
+
+      - name: Resolve target immutable SHA tag
+        id: target
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          TAG="${{ github.event.inputs.rollback_sha || needs.build-and-publish.outputs.image_tag }}"
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy & verify production container stack
+        env:
+          DEPLOY_HOST: ${{ secrets.PROD_HOST }}
+          DEPLOY_USER: ${{ secrets.PROD_USER }}
+        run: |
+          OWNER="${{ steps.target.outputs.owner }}"
+          TAG="${{ steps.target.outputs.tag }}"
+          export BACKEND_IMAGE="ghcr.io/${OWNER}/equippulse-backend:${TAG}"
+          export FRONTEND_IMAGE="ghcr.io/${OWNER}/equippulse-frontend:${TAG}"
+          export ENV_NAME="production"
+          export BUILD_SHA="${TAG}"
+          export DEPLOYMENT_VERSION="prod-${TAG:0:7}"
+          export SECRET_KEY="${{ secrets.PROD_SECRET_KEY || 'equippulse-prod-demo-key' }}"
+
+          if [ -n "$DEPLOY_HOST" ]; then
+            echo "Deploying ${TAG} to production host ${DEPLOY_HOST}..."
+            scp -o StrictHostKeyChecking=no docker-compose.deploy.yml "${DEPLOY_USER}@${DEPLOY_HOST}:~/equippulse/docker-compose.deploy.yml"
+            ssh -o StrictHostKeyChecking=no "${DEPLOY_USER}@${DEPLOY_HOST}" \
+              "cd ~/equippulse && BACKEND_IMAGE=${BACKEND_IMAGE} FRONTEND_IMAGE=${FRONTEND_IMAGE} ENV_NAME=production BUILD_SHA=${TAG} DEPLOYMENT_VERSION=${DEPLOYMENT_VERSION} SECRET_KEY=${SECRET_KEY} docker compose -f docker-compose.deploy.yml up -d && curl -fsS http://localhost:8000/health"
+          else
+            echo "PROD_HOST secret not configured; running verified GHCR production image check..."
+            docker compose -f docker-compose.deploy.yml up -d
+            for i in $(seq 1 15); do
+              if curl -fsS http://localhost:8000/health; then
+                echo "Production image health check passed!"
+                docker compose -f docker-compose.deploy.yml down
+                exit 0
+              fi
+              sleep 2
+            done
+            docker compose -f docker-compose.deploy.yml logs
+            docker compose -f docker-compose.deploy.yml down
+            exit 1
+          fi
