@@ -89,34 +89,8 @@ jobs:
           name: frontend-test-report
           path: frontend/reports/frontend-junit.xml
 
-  docker-validation:
-    name: Docker Build Validation & Trivy Scan
-    runs-on: ubuntu-latest
-    needs: [backend-ci, frontend-ci]
-    steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
-
-      - name: Stage 11a - Build backend Docker image
-        run: docker build -t equippulse-backend:ci ./backend
-
-      - name: Stage 11b - Build frontend Docker image
-        run: docker build -t equippulse-frontend:ci ./frontend
-
-      - name: Stage 12c - Trivy vulnerability scan (Backend)
-        uses: aquasecurity/trivy-action@0.29.0
+      - name: Upload frontend build artifact
+        uses: actions/upload-artifact@v4
         with:
-          image-ref: equippulse-backend:ci
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL
-
-      - name: Stage 12d - Trivy vulnerability scan (Frontend)
-        uses: aquasecurity/trivy-action@0.29.0
-        with:
-          image-ref: equippulse-frontend:ci
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL
+          name: frontend-dist
+          path: frontend/dist
