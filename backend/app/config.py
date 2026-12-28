@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     )
 
     # Configurable Equipment Health Thresholds
-    engine_temp_warning_c: float = 95.0
+    engine_temp_warning_c: float = 94.0
     engine_temp_critical_c: float = 108.0
     vibration_warning_mms: float = 7.0
     vibration_critical_mms: float = 11.0
